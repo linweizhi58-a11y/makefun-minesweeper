@@ -1,9 +1,9 @@
 import os
 
 _NEIGH_CACHE = {}
-_TO_BIN = str.maketrans("?012345678", "1000000000")
 _TO_BIN_B = bytes.maketrans(b"?012345678", b"1000000000")
 _EXTRA = (0, 0, 9, 16, 21, 25, 29, 32, 35)
+_U = (0, 1, 3, 7, 15, 31, 63, 127, 255)
 _RD = getattr(os, "O_BINARY", 0)
 _WR = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | _RD
 
@@ -24,8 +24,8 @@ def _get_neigh_masks(rows, cols):
     return _NEIGH_CACHE[key]
 
 
-def _propagate(clues, rem_m, rem_u):
-    nm = ns = fm = fs = 0
+def _propagate(clues, rem_m, rem_u, nm=0, ns=0):
+    fm = fs = 0
     while True:
         if nm & ns:
             return None
@@ -37,19 +37,19 @@ def _propagate(clues, rem_m, rem_u):
             rem_u &= ~fa
         dedup = {}
         nm2 = ns2 = 0
-        for mask, target, _ in clues:
+        for mask, target, cnt in clues:
             if fa and (mask & fa):
                 target -= (mask & nm).bit_count()
                 mask &= ~fa
-            cnt = mask.bit_count()
+                cnt = mask.bit_count()
             if target < 0 or target > cnt:
                 return None
             if target == 0:
                 ns2 |= mask
             elif target == cnt:
                 nm2 |= mask
-            elif (prev := dedup.get(mask)) is not None:
-                if prev[1] != target:
+            elif mask in dedup:
+                if dedup[mask][1] != target:
                     return None
             else:
                 dedup[mask] = [mask, target, cnt]
@@ -68,84 +68,117 @@ def _propagate(clues, rem_m, rem_u):
             clues.sort(key=lambda x: x[2])
             for i in range(n):
                 ci = clues[i]
-                if not ci[0]:
+                mi = ci[0]
+                if not mi:
                     continue
+                ti, li = ci[1], ci[2]
                 for j in range(i + 1, n):
                     cj = clues[j]
-                    inter = ci[0] & cj[0]
+                    mj = cj[0]
+                    inter = mi & mj
                     if not inter:
                         continue
-                    if inter == ci[0] or inter == cj[0]:
-                        sub, sup = (ci, cj) if inter == ci[0] else (cj, ci)
-                        rm, rt, rl = sup[0] ^ sub[0], sup[1] - sub[1], sup[2] - sub[2]
-                        if rt < 0 or rt > rl:
-                            return None
-                        sup[0], sup[1], sup[2], changed = rm, rt, rl, True
+                    if inter == mi or inter == mj:
+                        if inter == mi:
+                            rm, rt, rl = mj ^ mi, cj[1] - ti, cj[2] - li
+                            if rt < 0 or rt > rl:
+                                return None
+                            cj[0], cj[1], cj[2] = rm, rt, rl
+                        else:
+                            rm, rt, rl = mi ^ mj, ti - cj[1], li - cj[2]
+                            if rt < 0 or rt > rl:
+                                return None
+                            ci[0], ci[1], ci[2] = rm, rt, rl
+                            mi, ti, li = rm, rt, rl
+                        changed = True
                         if rt == 0:
                             ns |= rm
                         elif rt == rl:
                             nm |= rm
-                    elif ci[1] != cj[1]:
-                        hi, lo = (ci, cj) if ci[1] > cj[1] else (cj, ci)
-                        if hi[1] - lo[1] == hi[2] - inter.bit_count():
-                            nm |= hi[0] ^ inter
-                            ns |= lo[0] ^ inter
+                    elif ti != cj[1]:
+                        if ti > cj[1]:
+                            if ti - cj[1] == li - inter.bit_count():
+                                nm |= mi ^ inter
+                                ns |= mj ^ inter
+                        elif cj[1] - ti == cj[2] - inter.bit_count():
+                            nm |= mj ^ inter
+                            ns |= mi ^ inter
 
         if not (nm or ns or changed):
             break
     return clues, rem_m, rem_u, fm, fs
 
 
-def _lane_mask(bits, clane):
-    out = 0
-    while bits:
-        lsb = bits & -bits
-        out |= clane[lsb.bit_length() - 1]
-        bits ^= lsb
-    return out
-
-
 def _gen_combos(new_list, total_cap, need):
-    out, nn = [], len(new_list)
+    nn = len(new_list)
+    if nn == 2:
+        (c0, s0), (c1, s1) = new_list
+        lo = need - c1
+        if lo < 0:
+            lo = 0
+        hi = c0 if c0 < need else need
+        if s0 >= 0 and s1 >= 0:
+            return [(_U[v] << s0) | (_U[need - v] << s1) for v in range(lo, hi + 1)]
+        if s0 >= 0:
+            return [_U[v] << s0 for v in range(lo, hi + 1)]
+        if s1 >= 0:
+            return [_U[need - v] << s1 for v in range(lo, hi + 1)]
+        return (0,)
+    out = []
+    append = out.append
 
     def rec(idx, cur_sum, rem_cap, state):
         if idx == nn:
-            out.append(state)
+            append(state)
             return
         cap_k, sh_k = new_list[idx]
         rem_after = rem_cap - cap_k
-        for v in range(max(0, need - cur_sum - rem_after), min(cap_k, need - cur_sum) + 1):
-            nxt = state | (((1 << v) - 1) << sh_k) if sh_k >= 0 else state
-            rec(idx + 1, cur_sum + v, rem_after, nxt)
+        lo = need - cur_sum - rem_after
+        if lo < 0:
+            lo = 0
+        hi = need - cur_sum
+        if hi > cap_k:
+            hi = cap_k
+        if sh_k >= 0:
+            for v in range(lo, hi + 1):
+                rec(idx + 1, cur_sum + v, rem_after, state | (_U[v] << sh_k))
+        else:
+            for v in range(lo, hi + 1):
+                rec(idx + 1, cur_sum + v, rem_after, state)
 
     rec(0, 0, total_cap, 0)
-    return tuple(out)
+    return out
 
 
 def _order_clues(clue_cls, multi_mask, extra):
     ordered, fut_cls, seen, rem = [], [], 0, list(range(len(clue_cls)))
     while len(rem) > 1:
-        pref, acc = [], 0
+        pref = []
+        papp = pref.append
+        acc = 0
         for c in rem:
-            pref.append(acc)
+            papp(acc)
             acc |= clue_cls[c]
-        suf, best_p, best_sc, best_fut = 0, 0, (3, 0, 0), 0
+        unseen = ~seen
+        suf = best_p = best_fut = 0
+        bt, bc, bkn = 3, 0, 0
         for p in range(len(rem) - 1, -1, -1):
             cm = clue_cls[rem[p]]
-            kn = (cm & ~seen).bit_count()
+            kn = (cm & unseen).bit_count()
             tier = kn if kn < 2 else 2
-            if tier <= best_sc[0]:
+            if tier <= bt:
                 fut = pref[p] | suf
                 act = (seen | cm) & fut
                 cost = act.bit_count() << 4
-                mt = act & multi_mask
-                while mt:
-                    lsb = mt & -mt
-                    cost += extra[lsb]
-                    mt ^= lsb
-                sc = (tier, cost, kn)
-                if sc <= best_sc:
-                    best_sc, best_p, best_fut = sc, p, fut
+                if tier < bt or cost <= bc:
+                    if multi_mask:
+                        mt = act & multi_mask
+                        while mt:
+                            lsb = mt & -mt
+                            cost += extra[lsb]
+                            mt ^= lsb
+                    if tier < bt or cost < bc or (cost == bc and kn <= bkn):
+                        bt, bc, bkn, best_p, best_fut = tier, cost, kn, p, fut
             suf |= cm
         chosen = rem.pop(best_p)
         ordered.append(chosen)
@@ -156,17 +189,23 @@ def _order_clues(clue_cls, multi_mask, extra):
 
 def _solve_component(comp_clues, min_w, max_w):
     n_cl = len(comp_clues)
+    if n_cl == 1:
+        _, ct, _ = comp_clues[0]
+        return (1 << ct, None) if min_w <= ct <= max_w else (0, None)
+
     var_sig = {}
+    vget = var_sig.get
     for ci, (cm, _, _) in enumerate(comp_clues):
         bit = 1 << ci
         while cm:
             lsb = cm & -cm
-            var_sig[lsb] = var_sig.get(lsb, 0) | bit
+            var_sig[lsb] = vget(lsb, 0) | bit
             cm ^= lsb
 
     sig_caps = {}
+    sget = sig_caps.get
     for sig in var_sig.values():
-        sig_caps[sig] = sig_caps.get(sig, 0) + 1
+        sig_caps[sig] = sget(sig, 0) + 1
 
     cls_caps = list(sig_caps.values())
     tot_cap = len(var_sig)
@@ -183,16 +222,25 @@ def _solve_component(comp_clues, min_w, max_w):
 
     ordered, fut_cls = _order_clues(clue_cls, multi_mask, extra)
     clane = [0] * len(cls_caps)
-    seen = prev_act = seen_cap = 0
+    seen = prev_act = used_bits = seen_cap = 0
     dp, bwd_steps = {0: 1}, []
 
     for cl, fut in zip(ordered, fut_cls):
         cm, ct = clue_cls[cl], comp_clues[cl][1]
         next_seen = seen | cm
         next_act = next_seen & fut
-        old_mask = _lane_mask(cm & seen, clane)
-        keep_mask = _lane_mask(prev_act & next_act, clane)
-        used_bits = keep_mask
+        old_mask = 0
+        tmp = cm & seen
+        while tmp:
+            lsb = tmp & -tmp
+            old_mask |= clane[lsb.bit_length() - 1]
+            tmp ^= lsb
+        die = prev_act & ~next_act
+        while die:
+            lsb = die & -die
+            used_bits ^= clane[lsb.bit_length() - 1]
+            die ^= lsb
+        keep_mask = used_bits
 
         new_list, new_cap, new_lm, dead_cap = [], 0, 0, 0
         tmp = cm & ~seen
@@ -202,7 +250,7 @@ def _solve_component(comp_clues, min_w, max_w):
             cap = cls_caps[c]
             new_cap += cap
             if next_act & lsb:
-                lm, pos = (1 << cap) - 1, 0
+                lm, pos = _U[cap], 0
                 while used_bits & lm:
                     lm <<= 1
                     pos += 1
@@ -216,27 +264,73 @@ def _solve_component(comp_clues, min_w, max_w):
             tmp ^= lsb
 
         seen_cap += new_cap
-        lo_w = max(0, min_w - (tot_cap - seen_cap))
+        lo_w = min_w - (tot_cap - seen_cap)
+        if lo_w < 0:
+            lo_w = 0
         if lo_w > max_w:
             return 0, None
         keep_w = ((1 << (max_w + 1)) - 1) ^ ((1 << lo_w) - 1)
 
-        nxt, cbn = {}, {}
-        nget, cget = nxt.get, cbn.get
-        for s, wm in dp.items():
-            need = ct - (s & old_mask).bit_count()
-            if 0 <= need <= new_cap and (nwm := (wm << need) & keep_w):
-                cb = cget(need)
-                if cb is None:
-                    cb = cbn[need] = _gen_combos(new_list, new_cap, need)
-                base_s = s & keep_mask
-                for na in cb:
-                    ns = base_s | na
-                    nxt[ns] = nget(ns, 0) | nwm
+        if not fut:
+            fw = 0
+            for s, wm in dp.items():
+                need = ct - (s & old_mask).bit_count()
+                if 0 <= need <= new_cap:
+                    fw |= (wm << need) & keep_w
+            if not fw:
+                return 0, None
+            bwd_steps.append((dp, ct, old_mask, 0, None, new_list, 0, dead_cap, new_cap))
+            return fw, bwd_steps
+
+        nxt, cbn = {}, None
+        nn = len(new_list)
+        if nn == 0:
+            for s, wm in dp.items():
+                if (s & old_mask).bit_count() == ct and (nwm := wm & keep_w):
+                    ns = s & keep_mask
+                    if ns in nxt:
+                        nxt[ns] |= nwm
+                    else:
+                        nxt[ns] = nwm
+        elif nn == 1:
+            c0, sh0 = new_list[0]
+            if sh0 >= 0:
+                for s, wm in dp.items():
+                    need = ct - (s & old_mask).bit_count()
+                    if 0 <= need <= c0 and (nwm := (wm << need) & keep_w):
+                        ns = (s & keep_mask) | (_U[need] << sh0)
+                        if ns in nxt:
+                            nxt[ns] |= nwm
+                        else:
+                            nxt[ns] = nwm
+            else:
+                for s, wm in dp.items():
+                    need = ct - (s & old_mask).bit_count()
+                    if 0 <= need <= c0 and (nwm := (wm << need) & keep_w):
+                        ns = s & keep_mask
+                        if ns in nxt:
+                            nxt[ns] |= nwm
+                        else:
+                            nxt[ns] = nwm
+        else:
+            cbn = [None] * (new_cap + 1)
+            for s, wm in dp.items():
+                need = ct - (s & old_mask).bit_count()
+                if 0 <= need <= new_cap and (nwm := (wm << need) & keep_w):
+                    cb = cbn[need]
+                    if cb is None:
+                        cb = cbn[need] = _gen_combos(new_list, new_cap, need)
+                    base_s = s & keep_mask
+                    for na in cb:
+                        ns = base_s | na
+                        if ns in nxt:
+                            nxt[ns] |= nwm
+                        else:
+                            nxt[ns] = nwm
         if not nxt:
             return 0, None
 
-        bwd_steps.append((dp, ct, old_mask, keep_mask, cbn, new_list, new_lm, dead_cap))
+        bwd_steps.append((dp, ct, old_mask, keep_mask, cbn, new_list, new_lm, dead_cap, new_cap))
         dp, seen, prev_act = nxt, next_seen, next_act
 
     final_w = dp.get(0, 0)
@@ -244,33 +338,66 @@ def _solve_component(comp_clues, min_w, max_w):
 
 
 def _backward_forced(allow_w, bwd_steps):
+    if bwd_steps is None:
+        return 0, 0
     back = {0: allow_w}
     mines = safe = 0
 
-    for layer, ct, old_mask, keep_mask, cbn, new_list, new_lm, dead_cap in reversed(bwd_steps):
-        bget, cget = back.get, cbn.get
+    for layer, ct, old_mask, keep_mask, cbn, new_list, new_lm, dead_cap, new_cap in reversed(bwd_steps):
         nxt_back, step_or, step_and = {}, 0, new_lm
         dp_ok = dnf_ok = dead_cap == 0
 
-        for s, wm in layer.items():
-            if cb := cget(need := ct - (s & old_mask).bit_count()):
-                base_s, sb = s & keep_mask, 0
-                for na in cb:
-                    m = bget(base_s | na, 0)
-                    if m and (feas := (m >> need) & wm):
-                        sb |= feas
-                        step_or |= na
-                        step_and &= na
-                        if not (dp_ok and dnf_ok):
-                            dn = need - na.bit_count()
-                            dp_ok |= dn > 0
-                            dnf_ok |= dn < dead_cap
-                if sb:
-                    nxt_back[s] = sb
+        if cbn is None:
+            if not new_list:
+                for s, wm in layer.items():
+                    if (s & old_mask).bit_count() == ct:
+                        ns = s & keep_mask
+                        if ns in back and (feas := back[ns] & wm):
+                            nxt_back[s] = feas
+            else:
+                c0, sh0 = new_list[0]
+                if sh0 >= 0:
+                    for s, wm in layer.items():
+                        need = ct - (s & old_mask).bit_count()
+                        if 0 <= need <= c0:
+                            na = _U[need] << sh0
+                            ns = (s & keep_mask) | na
+                            if ns in back and (feas := (back[ns] >> need) & wm):
+                                nxt_back[s] = feas
+                                step_or |= na
+                                step_and &= na
+                else:
+                    for s, wm in layer.items():
+                        need = ct - (s & old_mask).bit_count()
+                        if 0 <= need <= c0:
+                            ns = s & keep_mask
+                            if ns in back and (feas := (back[ns] >> need) & wm):
+                                nxt_back[s] = feas
+                                if need > 0:
+                                    dp_ok = True
+                                if need < c0:
+                                    dnf_ok = True
+        else:
+            for s, wm in layer.items():
+                need = ct - (s & old_mask).bit_count()
+                if 0 <= need <= new_cap and (cb := cbn[need]):
+                    base_s, sb = s & keep_mask, 0
+                    for na in cb:
+                        ns = base_s | na
+                        if ns in back and (feas := (back[ns] >> need) & wm):
+                            sb |= feas
+                            step_or |= na
+                            step_and &= na
+                            if not (dp_ok and dnf_ok):
+                                dn = need - na.bit_count()
+                                dp_ok |= dn > 0
+                                dnf_ok |= dn < dead_cap
+                    if sb:
+                        nxt_back[s] = sb
 
         for cap, sh in new_list:
             if sh >= 0:
-                lm = ((1 << cap) - 1) << sh
+                lm = _U[cap] << sh
                 if not (step_or & lm):
                     safe += cap
                 elif (step_and & lm) == lm:
@@ -286,15 +413,28 @@ def _backward_forced(allow_w, bwd_steps):
 
 def solve_board(r_cnt, c_cnt, total_m, grid):
     neigh = _get_neigh_masks(r_cnt, c_cnt)
-    if grid and isinstance(grid[0], bytes):
-        flat = b"".join(grid)
-        u_mask = int(flat[::-1].translate(_TO_BIN_B), 2)
-        clues = [[neigh[i] & u_mask, b - 48, 0] for i, b in enumerate(flat) if b != 63]
-    else:
-        flat = "".join(grid)
-        u_mask = int(flat[::-1].translate(_TO_BIN), 2)
-        clues = [[neigh[i] & u_mask, ord(ch) - 48, 0] for i, ch in enumerate(flat) if ch != "?"]
-    prop = _propagate(clues, total_m, u_mask)
+    flat = b"".join(grid) if (grid and isinstance(grid[0], bytes)) else "".join(grid).encode("ascii")
+    u_mask = int(flat[::-1].translate(_TO_BIN_B), 2)
+    clues, nm, ns = [], 0, 0
+    capp = clues.append
+    for i, b in enumerate(flat):
+        if b != 63:
+            t = b - 48
+            cm = neigh[i] & u_mask
+            if not cm:
+                if t:
+                    return 0, 0
+            elif t == 0:
+                ns |= cm
+            else:
+                cnt = cm.bit_count()
+                if t == cnt:
+                    nm |= cm
+                elif t < 0 or t > cnt:
+                    return 0, 0
+                else:
+                    capp([cm, t, cnt])
+    prop = _propagate(clues, total_m, u_mask, nm, ns)
     if prop is None:
         return 0, 0
     items, rem_m, rem_u, fm, fs = prop
