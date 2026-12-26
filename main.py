@@ -1,9 +1,11 @@
 import os
-import sys
 
 _NEIGH_CACHE = {}
 _TO_BIN = str.maketrans("?012345678", "1000000000")
+_TO_BIN_B = bytes.maketrans(b"?012345678", b"1000000000")
 _EXTRA = (0, 0, 9, 16, 21, 25, 29, 32, 35)
+_RD = getattr(os, "O_BINARY", 0)
+_WR = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | _RD
 
 
 def _get_neigh_masks(rows, cols):
@@ -284,9 +286,14 @@ def _backward_forced(allow_w, bwd_steps):
 
 def solve_board(r_cnt, c_cnt, total_m, grid):
     neigh = _get_neigh_masks(r_cnt, c_cnt)
-    flat = "".join(grid)
-    u_mask = int(flat[::-1].translate(_TO_BIN), 2)
-    clues = [[neigh[i] & u_mask, ord(ch) - 48, 0] for i, ch in enumerate(flat) if ch != "?"]
+    if grid and isinstance(grid[0], bytes):
+        flat = b"".join(grid)
+        u_mask = int(flat[::-1].translate(_TO_BIN_B), 2)
+        clues = [[neigh[i] & u_mask, b - 48, 0] for i, b in enumerate(flat) if b != 63]
+    else:
+        flat = "".join(grid)
+        u_mask = int(flat[::-1].translate(_TO_BIN), 2)
+        clues = [[neigh[i] & u_mask, ord(ch) - 48, 0] for i, ch in enumerate(flat) if ch != "?"]
     prop = _propagate(clues, total_m, u_mask)
     if prop is None:
         return 0, 0
@@ -354,35 +361,54 @@ def solve_board(r_cnt, c_cnt, total_m, grid):
     return km, ks
 
 
-def solve_text(text):
-    tokens = text.split()
+def _read_all(fd):
+    data = os.read(fd, 65536)
+    if len(data) == 65536:
+        while chunk := os.read(fd, 65536):
+            data += chunk
+    return data
+
+
+def solve_bytes(data):
+    tokens = data.split()
     if not tokens:
-        return ""
+        return b""
     it = iter(tokens)
     out = []
     for _ in range(int(next(it))):
         r, c, m = int(next(it)), int(next(it)), int(next(it))
         mines, safe = solve_board(r, c, m, [next(it) for _ in range(r)])
-        out.append(f"{mines} {safe}")
-    return "\n".join(out) + "\n"
+        out.append(b"%d %d" % (mines, safe))
+    return b"\n".join(out) + b"\n"
+
+
+def solve_text(text):
+    return solve_bytes(text.encode("ascii")).decode("ascii")
 
 
 def process_directory(input_dir="/input", output_dir="/output"):
-    if not os.path.isdir(input_dir):
+    try:
+        files = [f for f in os.listdir(input_dir) if f.endswith(".in")]
+    except OSError:
         return False
-    join = os.path.join
-    files = sorted(
-        f for f in os.listdir(input_dir)
-        if f.endswith(".in") and os.path.isfile(join(input_dir, f))
-    )
     if not files:
         return False
-    os.makedirs(output_dir, exist_ok=True)
     for name in files:
-        with open(join(input_dir, name), "rb") as fin:
-            res = solve_text(fin.read().decode("ascii"))
-        with open(join(output_dir, name[:-3] + ".out"), "wb") as fout:
-            fout.write(res.encode("ascii"))
+        fd_in = os.open(input_dir + "/" + name, _RD)
+        raw = _read_all(fd_in)
+        if _RD:
+            os.close(fd_in)
+        res = solve_bytes(raw)
+        out_path = output_dir + "/" + name[:-3] + ".out"
+        try:
+            fd_out = os.open(out_path, _WR, 0o644)
+        except FileNotFoundError:
+            os.makedirs(output_dir, exist_ok=True)
+            fd_out = os.open(out_path, _WR, 0o644)
+        if res:
+            os.write(fd_out, res)
+        if _RD:
+            os.close(fd_out)
     return True
 
 
@@ -390,9 +416,9 @@ def main():
     in_dir = os.environ.get("MAKEFUN_INPUT_DIR") or "/input"
     out_dir = os.environ.get("MAKEFUN_OUTPUT_DIR") or "/output"
     if not process_directory(in_dir, out_dir):
-        res = solve_text(sys.stdin.buffer.read().decode("ascii"))
+        res = solve_bytes(_read_all(0))
         if res:
-            sys.stdout.buffer.write(res.encode("ascii"))
+            os.write(1, res)
 
 
 if __name__ == "__main__":
